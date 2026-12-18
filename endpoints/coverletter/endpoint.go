@@ -1,6 +1,7 @@
 package coverletter
 
 import (
+	"context"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -137,21 +138,30 @@ func (e *Endpoint) RegenerateCoverLetter(c *gin.Context) {
 		return
 	}
 
+	instructions := strings.TrimSpace(input.EditInstructions)
+	if instructions != "" && !input.UltraWrite && (coverLetter.Body == nil || strings.TrimSpace(*coverLetter.Body) == "") {
+		c.JSON(http.StatusConflict, gin.H{"error": "A draft is required for AI edits"})
+		return
+	}
+	var edit *EditInstructions
+	var sourceBody *string
+	if instructions != "" {
+		edit = &EditInstructions{Instructions: instructions}
+		if !input.UltraWrite {
+			sourceBody = coverLetter.Body
+		}
+	}
+
 	workflowId := NewCoverLetterWorkflowID()
-	if err := e.db.Model(&coverLetter).Updates(map[string]any{
-		"status":         model.CoverLetterStatusProcessing,
-		"workflow_id":    &workflowId,
-		"body":           gorm.Expr("NULL"),
-		"failure_reason": gorm.Expr("NULL"),
-	}).Error; err != nil {
+	started, err := e.beginCoverLetterRegeneration(ctx, id, userId, workflowId, sourceBody)
+	if err != nil {
 		e.logger.ErrorContext(ctx, "failed to update cover letter on regenerate", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to regenerate cover letter"})
 		return
 	}
-
-	var edit *EditInstructions
-	if input.EditInstructions != "" {
-		edit = &EditInstructions{Instructions: input.EditInstructions}
+	if !started {
+		c.JSON(http.StatusConflict, gin.H{"error": "Cover letter changed or is already being generated"})
+		return
 	}
 
 	coverLetter.Status = model.CoverLetterStatusProcessing
@@ -162,6 +172,20 @@ func (e *Endpoint) RegenerateCoverLetter(c *gin.Context) {
 		Id:     coverLetter.IdExternal.String(),
 		Status: model.CoverLetterStatusProcessing,
 	})
+}
+
+func (e *Endpoint) beginCoverLetterRegeneration(ctx context.Context, id uuid.UUID, userID uint, workflowID string, sourceBody *string) (bool, error) {
+	query := e.standaloneCoverLetterQuery(id, userID).WithContext(ctx).
+		Where("status <> ?", model.CoverLetterStatusProcessing)
+	if sourceBody != nil {
+		query = query.Where("body = ?", *sourceBody)
+	}
+	result := query.Updates(map[string]any{
+		"status":         model.CoverLetterStatusProcessing,
+		"workflow_id":    workflowID,
+		"failure_reason": nil,
+	})
+	return result.RowsAffected == 1, result.Error
 }
 
 type GetCoverLetterResponse struct {
@@ -338,10 +362,13 @@ func (e *Endpoint) createStandaloneCoverLetter(userId, resumeId uint, input Crea
 
 func (e *Endpoint) getStandaloneCoverLetter(id uuid.UUID, userId uint) (model.CoverLetter, error) {
 	var coverLetter model.CoverLetter
-	err := e.db.
-		Where("id_external = ? AND id_user = ? AND id_job_application IS NULL AND deleted_at IS NULL", id, userId).
-		First(&coverLetter).Error
+	err := e.standaloneCoverLetterQuery(id, userId).First(&coverLetter).Error
 	return coverLetter, err
+}
+
+func (e *Endpoint) standaloneCoverLetterQuery(id uuid.UUID, userId uint) *gorm.DB {
+	return e.db.Model(&model.CoverLetter{}).
+		Where("id_external = ? AND id_user = ? AND id_job_application IS NULL AND deleted_at IS NULL", id, userId)
 }
 
 func buildCoverLetterResponse(coverLetter *model.CoverLetter) GetCoverLetterResponse {

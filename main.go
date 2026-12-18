@@ -77,7 +77,7 @@ func main() {
 	if environment == "production" {
 		allowedOrigins = []string{"https://app.applywithiris.com"}
 	} else {
-		allowedOrigins = []string{"http://localhost:5173"}
+		allowedOrigins = []string{"http://localhost:5173", "http://localhost:5174"}
 	}
 
 	// AllowOriginFunc: gin-contrib/cors returns 403 when Origin is set and not
@@ -164,6 +164,7 @@ func main() {
 		protected.POST("/coverletter/regenerate", coverLetterEndpoint.RegenerateCoverLetter)
 		protected.GET("/coverletter", coverLetterEndpoint.GetCoverLetters)
 		protected.GET("/coverletter/:id", coverLetterEndpoint.GetCoverLetter)
+		protected.PUT("/coverletter/:id", coverLetterEndpoint.UpdateCoverLetter)
 
 		protected.GET("/realtime/events", realtimeEventsEndpoint.StreamEvents)
 
