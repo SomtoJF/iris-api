@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/SomtoJF/iris-api/endpoints/coverletter"
+	"github.com/SomtoJF/iris-api/endpoints/jobapplication"
 	"github.com/SomtoJF/iris-api/model"
 	"github.com/SomtoJF/iris-api/temporal"
 	"github.com/SomtoJF/iris-api/utils"
@@ -31,13 +32,14 @@ type Endpoint struct {
 type ApplyForJobRequest struct {
 	Url string `json:"url" binding:"required"`
 	// ResumeId is the external UUID of the resume to apply with. When omitted,
-	// the user's active resume is used.
+	// the user's resume preference is used.
 	ResumeId string `json:"resumeId"`
 }
 
 type InitiateApplicationWorkflowInput struct {
 	IdJobApplication      uint    `json:"id_job_application"`
 	ApplyAutonomously     bool    `json:"apply_autonomously"`
+	ResumeAutoSelect      bool    `json:"resume_auto_select,omitempty"`
 	BrowserPoolWorkflowId *string `json:"browser_pool_workflow_id"`
 }
 
@@ -76,7 +78,7 @@ func (e *Endpoint) InitiateApplication(c *gin.Context) {
 		return
 	}
 
-	resume, err := e.resolveResume(userId, &request.ResumeId)
+	resume, autoSelect, err := jobapplication.ResolveInitiationResume(c, e.db, userId, &request.ResumeId)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "No resume found"})
@@ -114,6 +116,7 @@ func (e *Endpoint) InitiateApplication(c *gin.Context) {
 	}, "InitiateApplicationWorkflow", InitiateApplicationWorkflowInput{
 		IdJobApplication:  jobApplication.IdJobApplication,
 		ApplyAutonomously: false,
+		ResumeAutoSelect:  autoSelect,
 	})
 	if err != nil {
 		e.logger.ErrorContext(c.Request.Context(), "failed to initiate application workflow", "error", err)
@@ -146,18 +149,6 @@ func (e *Endpoint) softDeleteApplication(c *gin.Context, jobApplication *model.J
 	if err := e.db.Model(jobApplication).Update("deleted_at", &now).Error; err != nil {
 		e.logger.ErrorContext(c.Request.Context(), "failed to soft-delete job application after initiate failure", "error", err, "id_job_application", jobApplication.IdJobApplication)
 	}
-}
-
-// resolveResume returns the resume identified by externalId (scoped to the user)
-// when provided, otherwise the user's active resume.
-func (e *Endpoint) resolveResume(userId uint, externalId *string) (model.Resume, error) {
-	var resume model.Resume
-	if externalId != nil && *externalId != "" {
-		err := e.db.Where("id_external = ? AND id_user = ? AND deleted_at IS NULL", *externalId, userId).First(&resume).Error
-		return resume, err
-	}
-	err := e.db.Where("id_user = ? AND is_active = true AND deleted_at IS NULL", userId).First(&resume).Error
-	return resume, err
 }
 
 // POST /extension/application/:id/autofill

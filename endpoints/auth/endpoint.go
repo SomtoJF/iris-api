@@ -291,8 +291,7 @@ func (e *Endpoint) ResetPassword(c *gin.Context) {
 	}
 
 	// Update the password in the database
-	user.PasswordHash = string(hashedPassword)
-	if err := e.DB.Save(&user).Error; err != nil {
+	if err := e.DB.Model(&user).Update("password_hash", string(hashedPassword)).Error; err != nil {
 		e.logger.ErrorContext(c.Request.Context(), "failed to update password", "error", err)
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update password"})
 		return
@@ -318,6 +317,7 @@ type GetUserResponse struct {
 	CreatedAt                  time.Time  `json:"createdAt"`
 	UpdatedAt                  time.Time  `json:"updatedAt"`
 	DeletedAt                  *time.Time `json:"deletedAt"`
+	ResumeAutoSelect           bool       `json:"resumeAutoSelect"`
 	IsAdmin                    bool       `json:"isAdmin"`
 }
 
@@ -347,6 +347,7 @@ func (e *Endpoint) GetCurrentUser(c *gin.Context) {
 		UpdatedAt:                  user.UpdatedAt,
 		DeletedAt:                  user.DeletedAt,
 		IsAdmin:                    user.IsAdmin,
+		ResumeAutoSelect:           user.ResumeAutoSelect,
 	}})
 }
 

@@ -47,7 +47,7 @@ func (e *Endpoint) resolveResume(userId uint, externalId *string) (model.Resume,
 type ApplyForJobRequest struct {
 	Url string `json:"url" binding:"required"`
 	// ResumeId is the external UUID of the resume to apply with. When omitted,
-	// the user's active resume is used.
+	// the user's resume preference is used.
 	ResumeId *string `json:"resumeId"`
 }
 
@@ -72,6 +72,7 @@ type ApplicationQueueItem struct {
 type InitiateApplicationWorkflowInput struct {
 	IdJobApplication      uint    `json:"id_job_application"`
 	ApplyAutonomously     bool    `json:"apply_autonomously"`
+	ResumeAutoSelect      bool    `json:"resume_auto_select,omitempty"`
 	BrowserPoolWorkflowId *string `json:"browser_pool_workflow_id"`
 }
 
@@ -92,7 +93,7 @@ func (e *Endpoint) ApplyForJob(c *gin.Context) {
 		return
 	}
 
-	resume, err := e.resolveResume(userId, request.ResumeId)
+	resume, autoSelect, err := ResolveInitiationResume(c, e.db, userId, request.ResumeId)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "No resume found"})
@@ -137,6 +138,7 @@ func (e *Endpoint) ApplyForJob(c *gin.Context) {
 	workflowInput := InitiateApplicationWorkflowInput{
 		IdJobApplication:      jobApplication.IdJobApplication,
 		ApplyAutonomously:     true,
+		ResumeAutoSelect:      autoSelect,
 		BrowserPoolWorkflowId: &e.browserPoolWorkflowId,
 	}
 	go func() {

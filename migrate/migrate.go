@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"log"
 	"strings"
 	"time"
@@ -14,6 +15,8 @@ import (
 var db *gorm.DB
 
 func main() {
+	resumeAutoSelect := flag.Bool("resume-auto-select", false, "migrate only the resume autoselect preference")
+	flag.Parse()
 	var err error
 
 	err = env.LoadEnvVariables()
@@ -24,6 +27,13 @@ func main() {
 	db, err = sqldb.ConnectToPostgres()
 	if err != nil {
 		log.Fatal(err)
+	}
+
+	if *resumeAutoSelect {
+		if err := migrateResumeAutoSelect(db); err != nil {
+			log.Fatalf("migrate resume autoselect preference: %v", err)
+		}
+		return
 	}
 
 	// dropAllApplicationTables()
@@ -154,6 +164,10 @@ func main() {
 		log.Fatalf("migrate company: %v", err)
 	}
 	log.Println("Migration completed")
+}
+
+func migrateResumeAutoSelect(db *gorm.DB) error {
+	return db.Exec(`ALTER TABLE "user" ADD COLUMN IF NOT EXISTS resume_auto_select boolean NOT NULL DEFAULT false`).Error
 }
 
 func migrateCompany(db *gorm.DB) error {

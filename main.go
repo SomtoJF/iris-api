@@ -136,6 +136,7 @@ func main() {
 		protected.POST("/logout", authEndpoint.Logout)
 		protected.POST("/reset-password", authEndpoint.ResetPassword)
 		protected.GET("/me", authEndpoint.GetCurrentUser)
+		protected.PATCH("/me/resume-settings", authEndpoint.UpdateResumeSettings)
 
 		protected.GET("/cost", costTrackingEndpoint.GetCostTracking)
 		protected.GET("/cost/search", costTrackingEndpoint.SearchCostEntities)
