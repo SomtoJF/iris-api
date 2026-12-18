@@ -146,10 +146,84 @@ func main() {
 	// if err := db.AutoMigrate(&model.WebsiteCache{}); err != nil {
 	// 	log.Fatal(err)
 	// }
-	if err := migrateChats(db); err != nil {
-		log.Fatalf("migrate chats: %v", err)
+	// if err := migrateChats(db); err != nil {
+	// 	log.Fatalf("migrate chats: %v", err)
+	// }
+
+	if err := migrateCompany(db); err != nil {
+		log.Fatalf("migrate company: %v", err)
 	}
 	log.Println("Migration completed")
+}
+
+func migrateCompany(db *gorm.DB) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec(`
+			DO $$
+			BEGIN
+				IF EXISTS (
+					SELECT 1 FROM pg_attribute
+					WHERE attrelid = to_regclass('company')
+						AND attname = 'company_name'
+						AND atttypid = 'tsvector'::regtype
+						AND NOT attisdropped
+				) THEN
+					LOCK TABLE company IN ACCESS EXCLUSIVE MODE;
+
+					IF EXISTS (SELECT 1 FROM company) THEN
+						RAISE EXCEPTION 'Restore original company names before migrating the populated tsvector column';
+					END IF;
+				END IF;
+
+				IF EXISTS (
+					SELECT 1 FROM pg_attribute
+					WHERE attrelid = to_regclass('company')
+						AND attname = 'research_expiry'
+						AND NOT attnotnull
+						AND NOT attisdropped
+				) THEN
+					LOCK TABLE company IN ACCESS EXCLUSIVE MODE;
+					UPDATE company SET research_expiry = CURRENT_TIMESTAMP WHERE research_expiry IS NULL;
+					ALTER TABLE company ALTER COLUMN research_expiry SET NOT NULL;
+				END IF;
+			END;
+			$$
+		`).Error; err != nil {
+			return err
+		}
+
+		if err := tx.AutoMigrate(&model.Company{}, &model.CompanyAlias{}); err != nil {
+			return err
+		}
+
+		if err := tx.Exec(`
+			CREATE INDEX IF NOT EXISTS idx_company_name_search
+				ON company USING GIN (to_tsvector('simple', company_name));
+			CREATE INDEX IF NOT EXISTS idx_company_exact_name
+				ON company (lower(btrim(company_name))) WHERE deleted_at IS NULL;
+			INSERT INTO company_alias (id_company, alias)
+				SELECT id_company, lower(btrim(company_name))
+				FROM company WHERE deleted_at IS NULL AND btrim(company_name) <> ''
+				ON CONFLICT (id_company, alias) DO NOTHING
+		`).Error; err != nil {
+			return err
+		}
+
+		return migrateJobApplicationCompany(tx)
+	})
+}
+
+func migrateJobApplicationCompany(tx *gorm.DB) error {
+	migrator := tx.Migrator()
+	application := &model.JobApplication{}
+	if err := tx.Exec(`ALTER TABLE job_application ADD COLUMN IF NOT EXISTS id_company bigint;
+		CREATE INDEX IF NOT EXISTS idx_job_application_company ON job_application (id_company)`).Error; err != nil {
+		return err
+	}
+	if !migrator.HasConstraint(application, "Company") {
+		return migrator.CreateConstraint(application, "Company")
+	}
+	return nil
 }
 
 func migrateChats(db *gorm.DB) error {

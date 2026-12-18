@@ -866,12 +866,26 @@ type JobApplicationComprehensiveResponse struct {
 	Url                   string                          `json:"url"`
 	JobTitle              string                          `json:"jobTitle"`
 	CompanyName           string                          `json:"companyName"`
+	Company               *CompanySummary                 `json:"company"`
 	Status                string                          `json:"status"`
 	Questions             []model.JobApplicationQuestions `json:"questions"`
 	JobDescription        string                          `json:"jobDescription"`
 	CoverLetter           *string                         `json:"coverLetter"`
 	CoverLetterStatus     model.CoverLetterStatus         `json:"coverLetterStatus,omitempty"`
 	Resume                ResumeSummary                   `json:"resume"`
+}
+
+type CompanySummary struct {
+	Name        string `json:"name"`
+	Domain      string `json:"domain"`
+	Description string `json:"description"`
+}
+
+func summarizeCompany(company *model.Company) *CompanySummary {
+	if company == nil {
+		return nil
+	}
+	return &CompanySummary{Name: company.CompanyName, Domain: company.Domain, Description: company.Description}
 }
 
 // get /jobs/:id/comprehensive
@@ -890,7 +904,9 @@ func (e *Endpoint) FetchJobApplicationComprehensive(c *gin.Context) {
 	}
 
 	var jobApplication model.JobApplication
-	if err := e.db.Preload("JobApplicationData").Preload("CoverLetter").Preload("Resume").Where("id_external = ? AND id_user = ?", id, userId).First(&jobApplication).Error; err != nil {
+	if err := e.db.Preload("JobApplicationData").Preload("CoverLetter").Preload("Resume").
+		Preload("Company", "deleted_at IS NULL").
+		Where("id_external = ? AND id_user = ?", id, userId).First(&jobApplication).Error; err != nil {
 		c.JSON(http.StatusNotFound, gin.H{"error": "Job application not found"})
 		return
 	}
@@ -914,6 +930,7 @@ func (e *Endpoint) FetchJobApplicationComprehensive(c *gin.Context) {
 		Url:                   jobApplication.Url,
 		JobTitle:              jobApplication.JobTitle,
 		CompanyName:           jobApplication.CompanyName,
+		Company:               summarizeCompany(jobApplication.Company),
 		Status:                string(jobApplication.Status),
 		Questions:             questions,
 		JobDescription:        jobApplication.JobDescription,
