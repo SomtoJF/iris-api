@@ -13,7 +13,7 @@ import (
 
 var db *gorm.DB
 
-func init() {
+func main() {
 	var err error
 
 	err = env.LoadEnvVariables()
@@ -26,9 +26,6 @@ func init() {
 		log.Fatal(err)
 	}
 
-}
-
-func main() {
 	// dropAllApplicationTables()
 
 	// log.Println("Starting migration on table user")
@@ -149,7 +146,45 @@ func main() {
 	// if err := db.AutoMigrate(&model.WebsiteCache{}); err != nil {
 	// 	log.Fatal(err)
 	// }
+	if err := migrateChats(db); err != nil {
+		log.Fatalf("migrate chats: %v", err)
+	}
 	log.Println("Migration completed")
+}
+
+func migrateChats(db *gorm.DB) error {
+	return db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS idx_job_application_owner
+			ON job_application (id_user, id_job_application)`).Error; err != nil {
+			return err
+		}
+
+		// Migrate chat tables without recursively migrating the existing user and application tables.
+		tables := tx.Session(&gorm.Session{})
+		tables.IgnoreRelationshipsWhenMigrating = true
+		if err := tables.AutoMigrate(&model.Chat{}, &model.ChatMessage{}); err != nil {
+			return err
+		}
+
+		migrator := tx.Migrator()
+		for _, relation := range []struct {
+			owner any
+			name  string
+		}{
+			{&model.Chat{}, "User"},
+			{&model.Chat{}, "JobApplication"},
+			{&model.ChatMessage{}, "Chat"},
+		} {
+			if !migrator.HasConstraint(relation.owner, relation.name) {
+				if err := migrator.CreateConstraint(relation.owner, relation.name); err != nil {
+					return err
+				}
+			}
+		}
+
+		return tx.Exec(`CREATE INDEX IF NOT EXISTS idx_chat_message_text_search
+			ON chat_message USING GIN (to_tsvector('english', message_text))`).Error
+	})
 }
 
 type legacyCoverLetterApplication struct {
@@ -373,6 +408,8 @@ func hardDeleteCoverLetterOnlyApplications() {
 func dropAllApplicationTables() {
 	log.Println("Dropping all application tables")
 	if err := db.Migrator().DropTable(
+		&model.ChatMessage{},
+		&model.Chat{},
 		&model.User{},
 		&model.Resume{},
 		&model.UserAction{},
