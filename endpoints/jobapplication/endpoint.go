@@ -298,6 +298,7 @@ type JobApplication struct {
 	Url                   string                     `json:"url"`
 	JobTitle              string                     `json:"jobTitle"`
 	CompanyName           string                     `json:"companyName"`
+	CompanyDomain         string                     `json:"companyDomain,omitempty"`
 	Status                model.JobApplicationStatus `json:"status"`
 	ResponseStatus        model.ResponseStatus       `json:"responseStatus"`
 	HasApplicationData    bool                       `json:"hasApplicationData"`
@@ -334,7 +335,10 @@ func (e *Endpoint) FetchAllJobApplications(c *gin.Context) {
 
 	baseQuery := e.db.Model(&model.JobApplication{}).
 		Where("id_user = ? AND deleted_at IS NULL", userId).
-		Preload("JobApplicationData")
+		Preload("JobApplicationData").
+		Preload("Company", func(db *gorm.DB) *gorm.DB {
+			return db.Select("id_company", "domain").Where("deleted_at IS NULL")
+		})
 	if request.Search != "" {
 		baseQuery = baseQuery.Where("job_title LIKE ? OR company_name LIKE ?", "%"+request.Search+"%", "%"+request.Search+"%")
 	}
@@ -367,11 +371,16 @@ func (e *Endpoint) FetchAllJobApplications(c *gin.Context) {
 
 	applications := make([]JobApplication, 0, len(jobApplications))
 	for _, jobApplication := range jobApplications {
+		var companyDomain string
+		if jobApplication.Company != nil {
+			companyDomain = jobApplication.Company.Domain
+		}
 		applications = append(applications, JobApplication{
 			Id:                    jobApplication.IdExternal.String(),
 			Url:                   jobApplication.Url,
 			JobTitle:              jobApplication.JobTitle,
 			CompanyName:           jobApplication.CompanyName,
+			CompanyDomain:         companyDomain,
 			Status:                jobApplication.Status,
 			ResponseStatus:        jobApplication.ResponseStatus,
 			HasApplicationData:    jobApplication.JobApplicationData != nil,
