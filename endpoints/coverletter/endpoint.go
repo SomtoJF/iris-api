@@ -31,11 +31,12 @@ func NewEndpoint(db *gorm.DB, temporalClient client.Client, logger *slog.Logger,
 }
 
 type CreateCoverLetterInput struct {
-	ResumeId       *string `json:"resumeId"`
-	CompanyName    string  `json:"companyName" binding:"required"`
-	JobTitle       string  `json:"jobTitle" binding:"required"`
-	JobDescription string  `json:"jobDescription" binding:"required"`
-	Url            string  `json:"url" binding:"required"`
+	ResumeId         *string `json:"resumeId"`
+	ResumeAutoSelect bool    `json:"resumeAutoSelect"`
+	CompanyName      string  `json:"companyName" binding:"required"`
+	JobTitle         string  `json:"jobTitle" binding:"required"`
+	JobDescription   string  `json:"jobDescription" binding:"required"`
+	Url              string  `json:"url" binding:"required"`
 }
 
 // CreateCoverLetterResponse is returned immediately (202) once generation has been
@@ -64,7 +65,12 @@ func (e *Endpoint) CreateCoverLetter(c *gin.Context) {
 		return
 	}
 
-	resume, err := e.resolveResume(userId, input.ResumeId)
+	if input.ResumeAutoSelect && input.ResumeId != nil && *input.ResumeId != "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Choose a resume or enable automatic selection"})
+		return
+	}
+
+	resume, err := e.resolveResume(userId, input.ResumeId, input.ResumeAutoSelect)
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "No resume found"})
@@ -87,7 +93,7 @@ func (e *Endpoint) CreateCoverLetter(c *gin.Context) {
 		return
 	}
 
-	e.GenerateCoverLetterAsync(userId, coverLetter, *coverLetter.WorkflowID, nil, false)
+	e.GenerateCoverLetterAsync(userId, coverLetter, *coverLetter.WorkflowID, GenerationOptions{ResumeAutoSelect: input.ResumeAutoSelect})
 
 	c.JSON(http.StatusAccepted, CreateCoverLetterResponse{
 		Id:     coverLetter.IdExternal.String(),
@@ -166,7 +172,7 @@ func (e *Endpoint) RegenerateCoverLetter(c *gin.Context) {
 
 	coverLetter.Status = model.CoverLetterStatusProcessing
 	coverLetter.WorkflowID = &workflowId
-	e.GenerateCoverLetterAsync(userId, coverLetter, workflowId, edit, input.UltraWrite)
+	e.GenerateCoverLetterAsync(userId, coverLetter, workflowId, GenerationOptions{Edit: edit, UltraWrite: input.UltraWrite})
 
 	c.JSON(http.StatusAccepted, CreateCoverLetterResponse{
 		Id:     coverLetter.IdExternal.String(),
@@ -196,6 +202,7 @@ type GetCoverLetterResponse struct {
 	JobDescription string                  `json:"jobDescription"`
 	Url            string                  `json:"url"`
 	ResumeId       string                  `json:"resumeId"`
+	ResumeName     string                  `json:"resumeName,omitempty"`
 	Status         model.CoverLetterStatus `json:"status"`
 	CreatedAt      time.Time               `json:"createdAt"`
 }
@@ -246,6 +253,7 @@ const coverLetterPreviewLimit = 240
 type CoverLetterListItem struct {
 	Id                 string                  `json:"id"`
 	CompanyName        string                  `json:"companyName"`
+	CompanyDomain      string                  `json:"companyDomain,omitempty"`
 	JobTitle           string                  `json:"jobTitle"`
 	JobDescription     string                  `json:"jobDescription"`
 	CoverLetterPreview string                  `json:"coverLetterPreview"`
@@ -253,7 +261,6 @@ type CoverLetterListItem struct {
 	ResumeId           string                  `json:"resumeId"`
 	Status             model.CoverLetterStatus `json:"status"`
 	CreatedAt          time.Time               `json:"createdAt"`
-	CompanyDomain      string                  `json:"companyDomain,omitempty"`
 }
 
 type FetchCoverLettersResponse struct {
@@ -336,13 +343,18 @@ func (e *Endpoint) GetCoverLetters(c *gin.Context) {
 
 // resolveResume returns the resume identified by externalId (scoped to the user)
 // when provided, otherwise the user's active resume.
-func (e *Endpoint) resolveResume(userId uint, externalId *string) (model.Resume, error) {
+func (e *Endpoint) resolveResume(userId uint, externalId *string, autoSelect bool) (model.Resume, error) {
 	var resume model.Resume
+	query := e.db.Where("id_user = ? AND deleted_at IS NULL", userId)
 	if externalId != nil && *externalId != "" {
-		err := e.db.Where("id_external = ? AND id_user = ? AND deleted_at IS NULL", *externalId, userId).First(&resume).Error
+		err := query.Where("id_external = ?", *externalId).First(&resume).Error
 		return resume, err
 	}
-	err := e.db.Where("id_user = ? AND is_active = true AND deleted_at IS NULL", userId).First(&resume).Error
+	if autoSelect {
+		err := query.Order("is_active DESC NULLS LAST, created_at DESC, id_resume DESC").First(&resume).Error
+		return resume, err
+	}
+	err := query.Where("is_active = true").First(&resume).Error
 	return resume, err
 }
 
@@ -389,6 +401,10 @@ func buildCoverLetterResponse(coverLetter *model.CoverLetter) GetCoverLetterResp
 		res.CoverLetter = *coverLetter.Body
 	}
 	res.ResumeId = coverLetter.Resume.IdExternal.String()
+	res.ResumeName = coverLetter.Resume.FileName
+	if name := coverLetter.Resume.DisplayName; name != nil && strings.TrimSpace(*name) != "" {
+		res.ResumeName = *name
+	}
 	return res
 }
 
@@ -404,6 +420,9 @@ func buildCoverLetterListItem(coverLetter *model.CoverLetter) CoverLetterListIte
 		CreatedAt:          coverLetter.CreatedAt,
 	}
 	item.ResumeId = coverLetter.Resume.IdExternal.String()
+	if coverLetter.Company != nil {
+		item.CompanyDomain = coverLetter.Company.Domain
+	}
 	return item
 }
 
@@ -419,6 +438,3 @@ func buildCoverLetterPreview(body *string) string {
 	}
 	return string(runes[:coverLetterPreviewLimit]) + "…"
 }
-	if coverLetter.Company != nil {
-		item.CompanyDomain = coverLetter.Company.Domain
-	}

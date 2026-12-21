@@ -25,18 +25,25 @@ type coverLetterWorkflowInput struct {
 	EditInstructions *EditInstructions `json:"edit_instructions,omitempty"`
 	// UltraWrite only applies in edit mode (EditInstructions set): true runs the
 	// full analysis write instead of the lightweight edit.
-	UltraWrite bool `json:"ultra_write,omitempty"`
+	UltraWrite       bool `json:"ultra_write,omitempty"`
+	ResumeAutoSelect bool `json:"resume_auto_select,omitempty"`
 }
 
 type EditInstructions struct {
 	Instructions string `json:"instructions"`
 }
 
+type GenerationOptions struct {
+	Edit             *EditInstructions
+	UltraWrite       bool
+	ResumeAutoSelect bool
+}
+
 func NewCoverLetterWorkflowID() string {
 	return fmt.Sprintf("cover-letter-%s", uuid.New().String())
 }
 
-func (e *Endpoint) runCoverLetterWorkflow(ctx context.Context, workflowId string, userId uint, coverLetter model.CoverLetter, edit *EditInstructions, ultraWrite bool) (string, error) {
+func (e *Endpoint) runCoverLetterWorkflow(ctx context.Context, workflowId string, userId uint, coverLetter model.CoverLetter, generation GenerationOptions) (string, error) {
 	options := client.StartWorkflowOptions{
 		ID:                       workflowId,
 		TaskQueue:                string(e.taskQueueName),
@@ -48,8 +55,9 @@ func (e *Endpoint) runCoverLetterWorkflow(ctx context.Context, workflowId string
 		IdCoverLetter:    coverLetter.IdCoverLetter,
 		IdJobApplication: coverLetter.JobApplicationId,
 		IdUser:           userId,
-		EditInstructions: edit,
-		UltraWrite:       ultraWrite,
+		EditInstructions: generation.Edit,
+		UltraWrite:       generation.UltraWrite,
+		ResumeAutoSelect: generation.ResumeAutoSelect,
 	}
 
 	run, err := e.temporalClient.ExecuteWorkflow(ctx, options, "CoverLetterWorkflow", workflowInput)
@@ -73,12 +81,12 @@ func (e *Endpoint) runCoverLetterWorkflow(ctx context.Context, workflowId string
 // request handler can return immediately. On completion it persists the result and
 // publishes a realtime event (ready/failed) to the user. coverLetter is taken by
 // value so the caller can return safely once the goroutine is spawned.
-func (e *Endpoint) GenerateCoverLetterAsync(userId uint, coverLetter model.CoverLetter, workflowId string, edit *EditInstructions, ultraWrite bool) {
+func (e *Endpoint) GenerateCoverLetterAsync(userId uint, coverLetter model.CoverLetter, workflowId string, generation GenerationOptions) {
 	go func() {
 		// The request context is cancelled once the handler returns, so use a fresh one.
 		ctx := context.Background()
 
-		body, err := e.runCoverLetterWorkflow(ctx, workflowId, userId, coverLetter, edit, ultraWrite)
+		body, err := e.runCoverLetterWorkflow(ctx, workflowId, userId, coverLetter, generation)
 		if err != nil {
 			e.logger.Error("cover letter workflow failed", "error", err)
 			e.failCoverLetter(ctx, &coverLetter, userId, err)

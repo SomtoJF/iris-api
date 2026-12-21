@@ -102,7 +102,7 @@ func (e *Endpoint) GenerateCoverLetter(c *gin.Context) {
 		return
 	}
 
-	e.coverLetters.GenerateCoverLetterAsync(userId, coverLetter, workflowId, nil, false)
+	e.coverLetters.GenerateCoverLetterAsync(userId, coverLetter, workflowId, coverletter.GenerationOptions{})
 
 	c.JSON(http.StatusAccepted, coverletter.CreateCoverLetterResponse{
 		Id:     coverLetter.IdExternal.String(),
