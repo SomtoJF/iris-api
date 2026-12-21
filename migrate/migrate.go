@@ -223,7 +223,10 @@ func migrateCompany(db *gorm.DB) error {
 			return err
 		}
 
-		return migrateJobApplicationCompany(tx)
+		if err := migrateJobApplicationCompany(tx); err != nil {
+			return err
+		}
+		return migrateCoverLetterCompany(tx)
 	})
 }
 
@@ -236,6 +239,18 @@ func migrateJobApplicationCompany(tx *gorm.DB) error {
 	}
 	if !migrator.HasConstraint(application, "Company") {
 		return migrator.CreateConstraint(application, "Company")
+	}
+	return nil
+}
+
+func migrateCoverLetterCompany(tx *gorm.DB) error {
+	if err := tx.Exec(`ALTER TABLE cover_letter ADD COLUMN IF NOT EXISTS id_company bigint;
+		CREATE INDEX IF NOT EXISTS idx_cover_letter_company ON cover_letter (id_company)`).Error; err != nil {
+		return err
+	}
+	letter := &model.CoverLetter{}
+	if migrator := tx.Migrator(); !migrator.HasConstraint(letter, "Company") {
+		return migrator.CreateConstraint(letter, "Company")
 	}
 	return nil
 }

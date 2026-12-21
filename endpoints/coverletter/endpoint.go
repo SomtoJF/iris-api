@@ -253,6 +253,7 @@ type CoverLetterListItem struct {
 	ResumeId           string                  `json:"resumeId"`
 	Status             model.CoverLetterStatus `json:"status"`
 	CreatedAt          time.Time               `json:"createdAt"`
+	CompanyDomain      string                  `json:"companyDomain,omitempty"`
 }
 
 type FetchCoverLettersResponse struct {
@@ -291,7 +292,10 @@ func (e *Endpoint) GetCoverLetters(c *gin.Context) {
 
 	baseQuery := e.db.Model(&model.CoverLetter{}).
 		Where("id_user = ? AND id_job_application IS NULL AND deleted_at IS NULL", userId).
-		Preload("Resume")
+		Preload("Resume").
+		Preload("Company", func(db *gorm.DB) *gorm.DB {
+			return db.Select("id_company", "domain").Where("deleted_at IS NULL")
+		})
 	if request.Search != "" {
 		like := "%" + request.Search + "%"
 		baseQuery = baseQuery.Where("job_title ILIKE ? OR company_name ILIKE ?", like, like)
@@ -415,3 +419,6 @@ func buildCoverLetterPreview(body *string) string {
 	}
 	return string(runes[:coverLetterPreviewLimit]) + "…"
 }
+	if coverLetter.Company != nil {
+		item.CompanyDomain = coverLetter.Company.Domain
+	}
