@@ -153,6 +153,8 @@ func main() {
 		protected.GET("/jobs", jobEndpoint.FetchAllJobApplications)
 		protected.GET("/jobs/:id/application-data", jobApplicationDataEndpoint.GetJobApplicationData)
 		protected.GET("/jobs/search/history", jobSearchEndpoint.GetJobSearchHistory)
+		protected.GET("/jobs/search/runs/latest", jobSearchEndpoint.GetLatestJobSearchRun)
+		protected.GET("/jobs/search/runs/:runId", jobSearchEndpoint.GetJobSearchRun)
 		protected.POST("/jobs/search", jobSearchEndpoint.TriggerJobSearch)
 
 		protected.POST("/extension/initiate", extensionJobApplicationEndpoint.InitiateApplication)

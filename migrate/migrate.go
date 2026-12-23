@@ -16,6 +16,7 @@ var db *gorm.DB
 
 func main() {
 	resumeAutoSelect := flag.Bool("resume-auto-select", false, "migrate only the resume autoselect preference")
+	jobSearch := flag.Bool("job-search", false, "migrate only the job search tables")
 	flag.Parse()
 	var err error
 
@@ -32,6 +33,13 @@ func main() {
 	if *resumeAutoSelect {
 		if err := migrateResumeAutoSelect(db); err != nil {
 			log.Fatalf("migrate resume autoselect preference: %v", err)
+		}
+		return
+	}
+
+	if *jobSearch {
+		if err := migrateJobSearch(db); err != nil {
+			log.Fatalf("migrate job search: %v", err)
 		}
 		return
 	}

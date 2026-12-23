@@ -2,7 +2,6 @@ package jobsearch
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -13,7 +12,6 @@ import (
 	"github.com/SomtoJF/iris-api/model"
 	"github.com/SomtoJF/iris-api/temporal"
 	"github.com/gin-gonic/gin"
-	"github.com/google/uuid"
 	"github.com/redis/go-redis/v9"
 	"go.temporal.io/sdk/client"
 	"gorm.io/gorm"
@@ -32,27 +30,37 @@ func NewEndpoint(db *gorm.DB, temporalClient client.Client, redis *redis.Client,
 }
 
 const DAILY_SEARCH_LIMIT = 2
-const REDIS_JOB_SEARCH_TTL = 24 * time.Hour // 24 hours
+const jobSearchReuseWindow = 24 * time.Hour
+const jobSearchHistoryTTL = 24 * time.Hour
 const REDIS_JOB_SEARCH_KEY_PREFIX = "job_search:"
 
 // JOB_SEARCH_HISTORY_MAX_ENTRIES caps Redis list length per user (newest-first via LPUSH).
 const JOB_SEARCH_HISTORY_MAX_ENTRIES = 100
 
 type JobDiscoveryWorkflowInput struct {
+	TrackStatus bool   `json:"track_status,omitempty"`
 	IdUser      uint   `json:"id_user"`
+	RunID       string `json:"run_id,omitempty"`
 	SearchQuery string `json:"search_query"`
 	Location    string `json:"location"`
 	DateCutoff  string `json:"date_cutoff"`
 }
 
 type JobDiscoveryWorkflowOutput struct {
-	Jobs []DiscoveredJob `json:"jobs"`
+	Status      model.JobSearchRunStatus
+	SearchQuery string
+	Location    string
+	DateCutoff  *string
+	RunID       string          `json:"run_id,omitempty"`
+	Jobs        []DiscoveredJob `json:"jobs"`
 }
 
 type DiscoveredJob struct {
-	Title       string `json:"title"`
-	Url         string `json:"url"`
-	CompanyName string `json:"company_name"`
+	LocationUnverified bool   `json:"location_unverified,omitempty"`
+	Title              string `json:"title"`
+	Url                string `json:"url"`
+	CompanyName        string `json:"company_name"`
+	CompanyDomain      string `json:"company_domain,omitempty"`
 	// DatePosted is the date the job was posted in YYYY-MM-DD format
 	DatePosted string `json:"date_posted"`
 }
@@ -75,15 +83,22 @@ type triggerJobSearchRequest struct {
 
 // jobSearchResponseJSON is the HTTP response for POST /jobs/search (camelCase JSON).
 type jobSearchResponse struct {
-	Jobs []discoveredJobJSON `json:"jobs"`
+	Status      model.JobSearchRunStatus `json:"status"`
+	SearchQuery string                   `json:"searchQuery"`
+	Location    string                   `json:"location"`
+	DateCutoff  *string                  `json:"dateCutoff"`
+	RunID       string                   `json:"runId,omitempty"`
+	Jobs        []discoveredJobJSON      `json:"jobs"`
 }
 
 type discoveredJobJSON struct {
-	Title       string `json:"title"`
-	Url         string `json:"url"`
-	CompanyName string `json:"companyName"`
-	DatePosted  string `json:"datePosted"`
-	Applied     bool   `json:"applied"`
+	LocationUnverified bool   `json:"locationUnverified,omitempty"`
+	Title              string `json:"title"`
+	Url                string `json:"url"`
+	CompanyName        string `json:"companyName"`
+	CompanyDomain      string `json:"companyDomain,omitempty"`
+	DatePosted         string `json:"datePosted"`
+	Applied            bool   `json:"applied"`
 }
 
 // JobSearchHistoryEntryJSON is one history row for API and Redis list v2 (camelCase JSON).
@@ -98,14 +113,19 @@ func jobDiscoveryOutputToResponse(out JobDiscoveryWorkflowOutput, appliedUrls ma
 	jobs := make([]discoveredJobJSON, 0, len(out.Jobs))
 	for _, j := range out.Jobs {
 		jobs = append(jobs, discoveredJobJSON{
-			Title:       j.Title,
-			Url:         j.Url,
-			CompanyName: j.CompanyName,
-			DatePosted:  j.DatePosted,
-			Applied:     appliedUrls[j.Url],
+			Title:              j.Title,
+			Url:                j.Url,
+			CompanyName:        j.CompanyName,
+			CompanyDomain:      j.CompanyDomain,
+			LocationUnverified: j.LocationUnverified,
+			DatePosted:         j.DatePosted,
+			Applied:            appliedUrls[j.Url],
 		})
 	}
-	return jobSearchResponse{Jobs: jobs}
+	return jobSearchResponse{
+		RunID: out.RunID, Status: out.Status, SearchQuery: out.SearchQuery,
+		Location: out.Location, DateCutoff: out.DateCutoff, Jobs: jobs,
+	}
 }
 
 func (e *Endpoint) getAppliedUrls(ctx context.Context, userId uint, urls []string) map[string]bool {
@@ -147,55 +167,22 @@ func (e *Endpoint) TriggerJobSearch(c *gin.Context) {
 		return
 	}
 
-	searchQuery := body.SearchQuery
-	location := body.Location
+	searchQuery := strings.TrimSpace(body.SearchQuery)
+	location := strings.TrimSpace(body.Location)
+	if searchQuery == "" || location == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "Search query and location are required"})
+		return
+	}
 	dateCutoff := ""
 	if body.DateCutoff != nil {
-		dateCutoff = *body.DateCutoff
+		dateCutoff = strings.TrimSpace(*body.DateCutoff)
 	}
 
-	cacheKey := jobSearchCacheKey(userId, searchQuery, location, dateCutoff)
-	if cached, ok := e.tryGetJobSearchFromCache(c.Request.Context(), cacheKey); ok {
-		// Cache hit still counts as the most recent search (but we dedupe).
-		e.upsertJobSearchHistory(c.Request.Context(), userId, searchQuery, location, dateCutoff)
+	e.acceptJobSearch(c, userId, searchQuery, location, dateCutoff)
+}
 
-		appliedUrls := e.getAppliedUrls(c.Request.Context(), userId, extractUrls(cached.Jobs))
-		c.JSON(http.StatusOK, jobDiscoveryOutputToResponse(cached, appliedUrls))
-		return
-	}
-
-	workflowOptions := client.StartWorkflowOptions{
-		ID:                       fmt.Sprintf("job-discovery-%d-%s", userId, uuid.New().String()),
-		TaskQueue:                string(e.taskQueueName),
-		WorkflowExecutionTimeout: 40 * time.Minute,
-		WorkflowTaskTimeout:      1 * time.Minute,
-	}
-
-	workflowInput := JobDiscoveryWorkflowInput{
-		IdUser:      userId,
-		SearchQuery: searchQuery,
-		Location:    location,
-		DateCutoff:  dateCutoff,
-	}
-	workflowRun, err := e.temporalClient.ExecuteWorkflow(c.Request.Context(), workflowOptions, "JobDiscoveryWorkflow", workflowInput)
-	if err != nil {
-		e.logger.ErrorContext(c.Request.Context(), "failed to start job discovery workflow", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to start job search"})
-		return
-	}
-
-	var output JobDiscoveryWorkflowOutput
-	if err := workflowRun.Get(c.Request.Context(), &output); err != nil {
-		e.logger.ErrorContext(c.Request.Context(), "job discovery workflow failed", "error", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Job search failed"})
-		return
-	}
-
-	e.setJobSearchCache(c.Request.Context(), cacheKey, output)
-	e.upsertJobSearchHistory(c.Request.Context(), userId, searchQuery, location, dateCutoff)
-
-	appliedUrls := e.getAppliedUrls(c.Request.Context(), userId, extractUrls(output.Jobs))
-	c.JSON(http.StatusOK, jobDiscoveryOutputToResponse(output, appliedUrls))
+func (e *Endpoint) jobSearchResponse(ctx context.Context, userID uint, output JobDiscoveryWorkflowOutput) jobSearchResponse {
+	return jobDiscoveryOutputToResponse(output, e.getAppliedUrls(ctx, userID, extractUrls(output.Jobs)))
 }
 
 func (e *Endpoint) GetJobSearchHistory(c *gin.Context) {
@@ -207,41 +194,6 @@ func (e *Endpoint) GetJobSearchHistory(c *gin.Context) {
 	}
 	entries := e.listJobSearchHistory(c.Request.Context(), userId)
 	c.JSON(http.StatusOK, gin.H{"data": entries}) // []JobSearchHistoryEntryJSON
-}
-
-// tryGetJobSearchFromCache returns (output, true) on a cache hit. On miss, corrupt
-// payload, Redis errors, or nil client it returns (zero, false) and logs when appropriate (fail-open).
-func (e *Endpoint) tryGetJobSearchFromCache(ctx context.Context, cacheKey string) (JobDiscoveryWorkflowOutput, bool) {
-	if e.redis == nil {
-		return JobDiscoveryWorkflowOutput{}, false
-	}
-	val, err := e.redis.Get(ctx, cacheKey).Result()
-	if err != nil {
-		if err != redis.Nil {
-			e.logger.ErrorContext(ctx, "job search cache redis GET failed", "error", err, "cache_key", cacheKey)
-		}
-		return JobDiscoveryWorkflowOutput{}, false
-	}
-	var out JobDiscoveryWorkflowOutput
-	if err := json.Unmarshal([]byte(val), &out); err != nil {
-		e.logger.ErrorContext(ctx, "job search cache corrupt entry", "cache_key", cacheKey, "error", err)
-		return JobDiscoveryWorkflowOutput{}, false
-	}
-	return out, true
-}
-
-func (e *Endpoint) setJobSearchCache(ctx context.Context, cacheKey string, output JobDiscoveryWorkflowOutput) {
-	if e.redis == nil {
-		return
-	}
-	payload, err := json.Marshal(output)
-	if err != nil {
-		e.logger.ErrorContext(ctx, "job search cache marshal failed", "error", err)
-		return
-	}
-	if err := e.redis.Set(ctx, cacheKey, payload, REDIS_JOB_SEARCH_TTL).Err(); err != nil {
-		e.logger.ErrorContext(ctx, "job search cache redis SET failed", "error", err, "cache_key", cacheKey)
-	}
 }
 
 func jobSearchHistoryKey(userId uint) string {
@@ -305,7 +257,7 @@ func (e *Endpoint) upsertJobSearchHistory(ctx context.Context, userId uint, sear
 	if len(toWrite) > 0 {
 		pipe.RPush(ctx, key, toWrite...)
 	}
-	pipe.Expire(ctx, key, REDIS_JOB_SEARCH_TTL)
+	pipe.Expire(ctx, key, jobSearchHistoryTTL)
 	if _, err := pipe.Exec(ctx); err != nil {
 		e.logger.ErrorContext(ctx, "job search history redis rebuild failed", "error", err)
 		return
@@ -334,23 +286,4 @@ func (e *Endpoint) listJobSearchHistory(ctx context.Context, userId uint) []JobS
 		out = append(out, entry)
 	}
 	return out
-}
-
-type jobSearchCacheFingerprint struct {
-	SearchQuery string `json:"search_query"`
-	Location    string `json:"location"`
-	DateCutoff  string `json:"date_cutoff"`
-}
-
-func jobSearchCacheKey(userId uint, searchQuery, location, dateCutoff string) string {
-	fp, err := json.Marshal(jobSearchCacheFingerprint{
-		SearchQuery: strings.TrimSpace(searchQuery),
-		Location:    strings.TrimSpace(location),
-		DateCutoff:  strings.TrimSpace(dateCutoff),
-	})
-	if err != nil {
-		fp = []byte{}
-	}
-	sum := sha256.Sum256(fp)
-	return fmt.Sprintf("%sresult:v1:%d:%x", REDIS_JOB_SEARCH_KEY_PREFIX, userId, sum)
 }
